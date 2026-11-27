@@ -1,0 +1,19 @@
+version: '3.9'
+
+services:
+  uc14-portal:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - NODE_ENV=production
+      - JWT_SECRET=${JWT_SECRET:-uc14-telecom-secret-signing-key-2026}
+    volumes:
+      - telecom_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  telecom_data:

@@ -1,0 +1,37 @@
+name: UC-14 CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-and-quality-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Syntax check all JavaScript modules
+        run: for f in $(find src tests -name "*.js"); do node --check "$f"; done
+
+      - name: Seed database & run full test suite (Unit, Integration, E2E, AC-01..08, NFR)
+        run: |
+          npm run seed
+          npm test
+
+      - name: Upload test report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uc14-test-report
+          path: docs/test-reports/TEST_REPORT.md
