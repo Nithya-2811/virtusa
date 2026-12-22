@@ -1,0 +1,26 @@
+{
+  "name": "frontend",
+  "version": "1.0.0",
+  "description": "",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "test": "node --test forms.test.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@fontsource-variable/geist": "^5.3.1",
+    "lucide-react": "^1.95.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@playwright/cli": "^0.1.27",
+    "playwright": "^1.67.0-alpha-2026-12-17",
+    "prettier": "^3.10.3",
+    "vite": "^8.4.5"
+  }
+}

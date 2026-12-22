@@ -1,0 +1,27 @@
+# Dependencies, bundler caches and builds
+node_modules/
+.vite/
+dist/
+*.tsbuildinfo
+
+# Local settings, simulated SMS messages and database files
+.env
+.env.*
+!.env.example
+*.log
+.mysql/
+mysql-data/
+
+# Tests and local design tools
+coverage/
+test-results/
+playwright-report/
+.playwright-cli/
+.taste-skill/
+
+# OS and editor temporary files
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*~
