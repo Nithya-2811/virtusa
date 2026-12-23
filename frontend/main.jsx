@@ -55,7 +55,7 @@ function Help({ close }) {
       <h3>Where is my OTP?</h3>
       <p>
         This local demo writes simulated SMS messages to the backend terminal
-        and backend/sms.log. Each code lasts five minutes. Three wrong codes
+        only. Each code lasts five minutes. Three wrong codes
         lock verification for 15 minutes.
       </p>
       <h3>Replacing a SIM?</h3>
