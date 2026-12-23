@@ -308,7 +308,7 @@ export function Challenge({
       </Submit>
       <small className="sms-note">
         <MessageSquareText size={15} />
-        Demo OTPs appear in <code>backend/sms.log</code>
+        Demo OTPs appear in the backend terminal
       </small>
     </>
   );

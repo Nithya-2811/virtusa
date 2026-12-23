@@ -1,28 +1,64 @@
 import express from "express";
 import cookies from "cookie-parser";
 import mysql from "mysql2/promise";
-import { readFile, appendFile } from "node:fs/promises";
-import { randomInt, randomUUID, randomBytes, createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import {
+  randomInt,
+  randomUUID,
+  randomBytes,
+  createHash,
+  createHmac,
+  timingSafeEqual,
+} from "node:crypto";
 import { z } from "zod";
+import { rateLimit } from "express-rate-limit";
 
 const env = process.env;
+const testing = !import.meta.main && env.NODE_ENV === "test";
+const database = testing ? "telecome_auth_test" : "telecome_auth";
+if (env.NODE_ENV === "production")
+  throw Error("Simulated SMS is only available in the local demo.");
+const ca = await readFile(new URL("mysql-ca.pem", import.meta.url)).catch(
+  (err) => {
+    if (err.code !== "ENOENT") throw err;
+    throw Error(
+      "Copy your local MySQL server's ca.pem to backend/mysql-ca.pem. See README.md.",
+    );
+  },
+);
 const options = {
   host: "127.0.0.1",
   port: Number(env.DB_PORT),
+  // MySQL's generated certificate has no loopback SAN. Trust only this instance's CA.
+  ssl: {
+    ca,
+    rejectUnauthorized: true,
+    verifyIdentity: false,
+    minVersion: "TLSv1.2",
+  },
   user: env.DB_USER,
   password: env.DB_PASSWORD,
 };
 const init = await mysql.createConnection(options);
 await init.query(
-  "CREATE DATABASE IF NOT EXISTS telecome_auth CHARACTER SET utf8mb4",
+  "CREATE DATABASE IF NOT EXISTS " + database + " CHARACTER SET utf8mb4",
 );
 await init.end();
-const pool = mysql.createPool({ ...options, database: "telecome_auth" });
+export const pool = mysql.createPool({ ...options, database, queueLimit: 50 });
 for (const sql of (
   await readFile(new URL("schema.sql", import.meta.url), "utf8")
 ).split(";"))
   if (sql.trim()) await pool.query(sql);
-const app = express();
+export const app = express();
+app.disable("x-powered-by");
+app.locals.deliver = ({ action, target, code }) =>
+  console.log(action, "to +91 ******" + target.slice(-4), "OTP", code);
+const instance = randomUUID();
+const otpKey = randomBytes(32);
+const otpDigest = (id, code) =>
+  createHmac("sha256", otpKey)
+    .update(id + code)
+    .digest();
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 const phone = z.string().regex(/^[6-9]\d{9}$/);
 const profile = z
@@ -34,10 +70,18 @@ const profile = z
 const check = (value, message, status = 400) => {
   if (!value) throw Object.assign(new Error(message), { status });
 };
-app.use(cookies(), express.json({ limit: "8kb" }));
 app.use((req, res, next) => {
   res.set("Cache-Control", "no-store");
+  res.set("X-Content-Type-Options", "nosniff");
+  const origin = req.get("Origin");
   if (
+    (origin &&
+      ![
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "http://127.0.0.1:4000",
+        "http://localhost:4000",
+      ].includes(origin)) ||
     !["localhost", "127.0.0.1"].includes(req.hostname) ||
     (req.method !== "GET" &&
       (!req.is("application/json") || req.get("X-Portal") !== "web"))
@@ -45,6 +89,17 @@ app.use((req, res, next) => {
     return res.sendStatus(403);
   next();
 });
+
+app.use(
+  ["/api/send", "/api/verify"],
+  rateLimit({
+    windowMs: 60000,
+    limit: 60,
+    legacyHeaders: false,
+    message: { error: "Too many requests. Try again in a minute." },
+  }),
+);
+app.use(cookies(), express.json({ limit: "8kb", inflate: false }));
 
 // One transaction per action. Row locks serialize retries, resends and verification.
 function route(path, handler, roles) {
@@ -54,7 +109,9 @@ function route(path, handler, roles) {
     const one = async (...args) => (await query(...args))[0];
     try {
       await db.beginTransaction();
-      const sid = hash(req.cookies.veya || "");
+      const sid = hash(
+        typeof req.cookies.veya === "string" ? req.cookies.veya : "",
+      );
       const user = await one(
         "SELECT u.* FROM users u JOIN sessions s ON s.userId=u.id WHERE digest=? AND expires>? FOR UPDATE",
         sid,
@@ -73,6 +130,7 @@ function route(path, handler, roles) {
         body: req.body,
       });
       await db.commit();
+      if (res.locals.sms) app.locals.deliver(res.locals.sms);
       res.status(result.status || 200).json(result);
     } catch (e) {
       await db.rollback();
@@ -85,13 +143,11 @@ function route(path, handler, roles) {
           .status(409)
           .json({ error: "This number is already registered." });
       if (!e.status) console.error(e.code || e.message);
-      res
-        .status(e.status || 500)
-        .json({
-          error: e.status
-            ? e.message
-            : "Unable to process this request. Please try again.",
-        });
+      res.status(e.status || 500).json({
+        error: e.status
+          ? e.message
+          : "Unable to process this request. Please try again.",
+      });
     } finally {
       db.release();
     }
@@ -145,7 +201,7 @@ const request = z.discriminatedUnion("action", [
   ),
 ]);
 const sessionActions = ["link", "alternate", "sim"];
-route("send", async ({ body, user, one, query, sid }) => {
+route("send", async ({ body, user, one, query, sid, res }) => {
   const data = request.parse(body);
   const { action, phone: number } = data;
   let target = number;
@@ -170,23 +226,24 @@ route("send", async ({ body, user, one, query, sid }) => {
     data.sid = sid;
   }
   const owner = await one("SELECT * FROM connections WHERE phone=?", number);
-  if (action === "login")
-    check(
-      await one("SELECT id FROM users WHERE phone=?", number),
-      "Use your primary number or create an account.",
-    );
-  if (["register", "link"].includes(action))
+  const deliver =
+    action === "login"
+      ? Boolean(await one("SELECT id FROM users WHERE phone=?", number))
+      : action !== "register" || !owner;
+  if (action === "link") {
     check(!owner, "This number is already linked.");
-  if (action === "link")
     check(
       number !== user.alternate,
       "Your alternate contact must stay separate.",
     );
+  }
   if (action === "alternate") {
     check(!user.alternate, "Alternate contact already set.");
     check(owner?.userId !== user.id, "Use a number outside your account.");
   }
-  const scope = privateAction ? action + "-" + user.id : "phone-" + number;
+  const scope = privateAction
+    ? action + "-" + user.id
+    : (action === "login" ? "phone-" : "register-") + number;
   await query("INSERT IGNORE INTO challenges(scopeKey) VALUES (?)", scope);
   const row = await one(
     "SELECT * FROM challenges WHERE scopeKey=? FOR UPDATE",
@@ -213,25 +270,22 @@ route("send", async ({ body, user, one, query, sid }) => {
   await query(
     "UPDATE challenges SET challengeId=?,payload=?,digest=?,expires=?,sent=?,failures=IF(locked>0,0,failures),locked=0 WHERE scopeKey=?",
     id,
-    JSON.stringify({ ...data, target }),
-    hash(id + code),
+    JSON.stringify({
+      ...(deliver ? { ...data, target } : { action: "unavailable" }),
+      instance,
+    }),
+    otpDigest(id, code).toString("hex"),
     expires,
     now,
     scope,
   );
-  const sms = [
-    new Date().toISOString(),
-    action,
-    "to +91 " + target,
-    "OTP " + code,
-  ].join(" | ");
-  await appendFile(new URL("sms.log", import.meta.url), sms + "\n");
-  console.log(sms);
+  if (deliver) res.locals.sms = { action, target, code };
   return { id, expires, last: target.slice(-4) };
 });
 route("verify", async ({ body, user, query, one, sid, res }) => {
   const { id, code } = z
     .object({ id: z.uuid(), code: z.string().regex(/^\d{6}$/) })
+    .strict()
     .parse(body);
   const row = await one(
     "SELECT * FROM challenges WHERE challengeId=? FOR UPDATE",
@@ -258,8 +312,11 @@ route("verify", async ({ body, user, query, one, sid, res }) => {
     "Too many attempts. Request a new code after the 15-minute lock.",
     429,
   );
-  check(now < row.expires, "Code expired. Request a new one.");
-  if (hash(id + code) !== row.digest) {
+  check(
+    row.payload.instance === instance && now < row.expires,
+    "Code expired. Request a new one.",
+  );
+  if (!timingSafeEqual(otpDigest(id, code), Buffer.from(row.digest, "hex"))) {
     const attempts = row.failures + 1;
     await query(
       "UPDATE challenges SET failures=?,locked=? WHERE challengeId=?",
@@ -275,6 +332,7 @@ route("verify", async ({ body, user, query, one, sid, res }) => {
           : "Incorrect code. " + (3 - attempts) + " attempts left.",
     };
   }
+  check(action !== "unavailable", "Unable to verify this code.");
   if (action === "register") {
     const result = await query(
       "INSERT INTO users(phone,name,email) VALUES (?,?,?)",
@@ -333,7 +391,17 @@ route("verify", async ({ body, user, query, one, sid, res }) => {
   return account(query, user);
 });
 
-if (process.argv.includes("--seed")) {
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = [400, 413, 415].includes(err.status) ? err.status : 500;
+  res
+    .status(status)
+    .json({
+      error: status === 500 ? "Service unavailable." : "Invalid request body.",
+    });
+});
+
+if (process.argv.includes("--seed") || testing) {
   for (const [i, role] of roles.entries()) {
     const num = "900000000" + (i + 1);
     await pool.query(
@@ -345,8 +413,8 @@ if (process.argv.includes("--seed")) {
       [num],
     );
   }
-  await pool.end();
-} else
+  if (!testing) await pool.end();
+} else if (import.meta.main)
   app.listen(4000, "127.0.0.1", () =>
     console.log("Veya API on http://127.0.0.1:4000"),
   );
