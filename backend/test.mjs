@@ -47,8 +47,10 @@ test("Module 1 local integration", async (t) => {
     await t.test(
       "TLS, origin checks, malformed requests and private login responses",
       async () => {
-        const [[tls]] = await db.query("SHOW SESSION STATUS LIKE 'Ssl_cipher'");
-        assert.ok(tls.Value);
+        const { rows } = await db.query(
+          "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+        );
+        assert.equal(rows[0].ssl, true);
         const headers = {
           "content-type": "application/json",
           "X-Portal": "web",
@@ -72,7 +74,7 @@ test("Module 1 local integration", async (t) => {
         });
         assert.ok(response.id);
         assert.equal(sms, undefined);
-        await db.execute("DELETE FROM challenges WHERE challengeId=?", [
+        await db.query("DELETE FROM challenges WHERE challenge_id=$1", [
           response.id,
         ]);
       },
@@ -121,11 +123,11 @@ test("Module 1 local integration", async (t) => {
       await post("verify", sim, 400);
       assert.equal(
         (
-          await db.execute(
-            "SELECT phone FROM sim_verifications WHERE userId=?",
+          await db.query(
+            "SELECT phone FROM sim_verifications WHERE user_id=$1",
             [userId],
           )
-        )[0][0].phone,
+        ).rows[0].phone,
         linked,
       );
       const previous = cookie;
@@ -138,14 +140,14 @@ test("Module 1 local integration", async (t) => {
       "login expiry, wrong attempts, resend lockout and recovery",
       async () => {
         const payload = await otp("login", phone);
-        await db.execute(
-          "UPDATE challenges SET expires=0,sent=0 WHERE challengeId=?",
+        await db.query(
+          "UPDATE challenges SET expires=0,sent=0 WHERE challenge_id=$1",
           [payload.id],
         );
         await post("verify", payload, 400);
         const first = await otp("login", phone);
         await post("verify", { ...first, code: "000000" }, 400);
-        await db.execute("UPDATE challenges SET sent=0 WHERE challengeId=?", [
+        await db.query("UPDATE challenges SET sent=0 WHERE challenge_id=$1", [
           first.id,
         ]);
         const retry = await otp("login", phone);
@@ -154,8 +156,8 @@ test("Module 1 local integration", async (t) => {
           await post("verify", { ...retry, code: "000000" }, status);
         await post("verify", retry, 429);
         await post("send", { action: "login", phone }, 429);
-        await db.execute(
-          "UPDATE challenges SET locked=1,sent=0 WHERE challengeId=?",
+        await db.query(
+          "UPDATE challenges SET locked=1,sent=0 WHERE challenge_id=$1",
           [retry.id],
         );
         assert.equal(
@@ -180,7 +182,7 @@ test("Module 1 local integration", async (t) => {
     }
   } finally {
     if (userId)
-      await db.execute("DELETE FROM users WHERE id=? AND phone=?", [
+      await db.query("DELETE FROM users WHERE id=$1 AND phone=$2", [
         userId,
         phone,
       ]);

@@ -4,13 +4,13 @@ Based on the six-page project brief in document.pdf. The stack, API routes, inte
 
 ## Architecture
 
-Use one mobile-first React + TypeScript application with separate navigation for customers, agents, and product administration. Place system administration behind its own permissions. Use Node.js + TypeScript with NestJS for a REST API and a background worker, sharing business logic. Start with one codebase divided into modules. Use MySQL with InnoDB for persistent records.
+Use one mobile-first React + TypeScript application with separate navigation for customers, agents, and product administration. Place system administration behind its own permissions. Use Node.js + TypeScript with NestJS for a REST API and a background worker, sharing business logic. Start with one codebase divided into modules. Use PostgreSQL for persistent records.
 
-    React → Node.js API → MySQL
+    React → Node.js API → PostgreSQL
                   ↓         ↓
              mock adapters  pending jobs → Node.js worker → mock adapters
 
-The API checks the user's permission on each account, line, bill, attachment, and action. React displays the results. The worker processes usage events, scheduled changes, notifications, retries, and refunds. Start with a database-backed job table. Consider Redis for shared caching and rate limits as load increases. Keep files in private storage with metadata in MySQL.
+The API checks the user's permission on each account, line, bill, attachment, and action. React displays the results. The worker processes usage events, scheduled changes, notifications, retries, and refunds. Start with a database-backed job table. Consider Redis for shared caching and rate limits as load increases. Keep files in private storage with metadata in PostgreSQL.
 
 Build five replaceable adapters. Mock billing supplies balances, bills, payment posting, and prorated quotes. Mock provisioning activates or restricts services. Mock usage mediation supplies data, voice, and SMS events. Simulated payments return transaction results. Simulated SMS delivers OTPs and alerts. Include test controls for delays, failures, and duplicate events. Real network integration, a billing engine, device sales, and retail systems are outside scope.
 
@@ -79,7 +79,7 @@ Return a tracking ID and show status history. Suggested ticket lifecycle is Open
 - **Product manager** — Draft plans and add-ons, enter price, validity, allowances, eligibility and launch time, preview, and schedule. The catalog includes the offer when its launch time arrives. Use versioned offers so edits preserve past purchases. No deployment is needed.
 - **Administrator** — Manage users, roles, permissions, and settings. Audit sensitive changes and mask personal information.
 
-## Suggested API and MySQL boundaries
+## Suggested API and PostgreSQL boundaries
 
 Routes are illustrative. Line-specific routes below use /connections/{id} as their prefix where appropriate.
 
