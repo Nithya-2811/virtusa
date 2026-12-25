@@ -52,25 +52,48 @@ This flow records identity verification only. It does not replace a physical SIM
 
 ## First-time setup
 
-Use Node.js 24, npm and MySQL 8. Run the commands below in PowerShell from the project root. The React/Vite frontend runs on port 5173 and forwards API calls to the Node.js/Express backend on port 4000.
+### macOS quick start
 
-### 1. Configure MySQL
+Install [Homebrew](https://brew.sh/) and follow its shell setup instructions. In Terminal, run these commands for a fresh clone.
 
-Start MySQL on `127.0.0.1:3306`. The backend creates the `telecome_auth` database and its [tables](backend/schema.sql) on first use. The configured MySQL user needs permission to create them.
-
-The API requires TLS. Copy the public CA certificate from your trusted local MySQL data directory to `backend/mysql-ca.pem` once per installation, and again if MySQL rotates its CA. Keep the file local. Only use the dedicated CA for this MySQL instance because its generated server certificate does not identify the loopback address. Never copy the private key. On Windows, run this from the project root with permission to read the MySQL data directory, adjusting the source path if needed.
-
-```powershell
-Copy-Item -LiteralPath "C:\ProgramData\MySQL\MySQL Server 8.0\Data\ca.pem" -Destination .\backend\mysql-ca.pem
+```bash
+brew install postgresql@18 node@24 openssl@3
+git clone --branch nithya https://github.com/Nithya-2728/virtusa.git
+cd virtusa
+bash setup-mac.sh
+bash dev-mac.sh
 ```
 
-Keep the existing `backend/.env` if already configured. For a new installation, copy the [environment template](backend/.env.example) and set `DB_USER`, `DB_PASSWORD` and `DB_PORT` in the copy.
+Open [Veya](http://127.0.0.1:5173). Sign in with `9000000001` and read the OTP in Terminal. Press Ctrl+C to stop the app. On later runs, use `bash dev-mac.sh` from the project folder. It starts the local database if needed and runs the API and frontend together.
 
-```powershell
-if (!(Test-Path .\backend\.env)) {
-    Copy-Item .\backend\.env.example .\backend\.env
-}
+The setup script creates a private PostgreSQL cluster in `~/.telecome-pg18` on port `55432`, generates local TLS and password files, creates both databases, installs dependencies, seeds demo accounts and runs the API tests. No SQL import is needed. Keep the generated files local. If you previously used the Mac ZIP setup, keep that clone's `backend/.env` and `backend/postgres-ca.pem` together with its existing cluster. A new clone on the same Mac needs copies of those two files before running setup.
+
+To browse the tables in pgAdmin 4, register **Telecome** with host `127.0.0.1`, port `55432`, maintenance database `telecome_auth`, user `telecome` and the password from `backend/.env`. Choose SSL mode `verify-full` and select `backend/postgres-ca.pem` as the root certificate. Expand **Databases → telecome_auth → Schemas → public → Tables**.
+
+To stop the database after closing the app, run the following command.
+
+```bash
+"$(brew --prefix postgresql@18)/bin/pg_ctl" -D "$HOME/.telecome-pg18/data" stop
 ```
+
+### Windows setup
+
+Use Node.js 24, npm and PostgreSQL 18. Run the commands below in PowerShell from the project root. The React/Vite frontend runs on port 5173 and forwards API calls to the Node.js/Express backend on port 4000.
+
+### 1. Configure PostgreSQL
+
+If this PC already has the Telecome PostgreSQL setup, keep the existing backend/.env and backend/postgres-ca.pem files and continue to step 2. The local server lives in %LOCALAPPDATA%\TelecomePG and starts at sign-in. Use the Telecome shortcuts in the Windows Start menu to start it manually or open pgAdmin.
+
+For a fresh installation, start PostgreSQL on 127.0.0.1 port 5432 with TLS and a server certificate valid for that IP. Copy the trusted public CA certificate (or the self-signed server certificate) to backend/postgres-ca.pem. Keep the private key on the server. In psql as a database administrator, run the following commands once.
+
+```sql
+CREATE ROLE telecome LOGIN;
+\password telecome
+CREATE DATABASE telecome_auth OWNER telecome;
+CREATE DATABASE telecome_auth_test OWNER telecome;
+```
+
+Copy [the environment template](backend/.env.example) to backend/.env and set DB_PASSWORD to the password you chose. The backend creates its [tables](backend/schema.sql) on startup. Seeding adds missing demo accounts without replacing existing profiles.
 
 ### 2. Install and start the backend
 
@@ -93,7 +116,7 @@ npm.cmd ci
 npm.cmd run dev
 ```
 
-Open [the sign-in page](http://127.0.0.1:5173). On later runs, start MySQL, run `npm.cmd run dev` (automatic restart) or `npm.cmd start` in `backend` and `npm.cmd run dev` in `frontend`. No reinstall or reseeding is required.
+Open [the sign-in page](http://127.0.0.1:5173). On later runs, start PostgreSQL, run `npm.cmd run dev` (automatic restart) or `npm.cmd start` in `backend` and `npm.cmd run dev` in `frontend`. No reinstall or reseeding is required.
 
 ## Verification
 
@@ -103,9 +126,9 @@ Open [the sign-in page](http://127.0.0.1:5173). On later runs, start MySQL, run 
 | Sign-in and registration tests in Chrome | `frontend` | `npm.cmd test` |
 | Frontend production build | `frontend` | `npm.cmd run build` |
 
-Run the [integration suite](backend/test.mjs) with MySQL running. It starts its own API on a temporary port and seeds a separate `telecome_auth_test` database. The test user needs schema creation and data access there. It uses a disposable customer and the three staff accounts to check registration, profile updates, OTP replay, expiry, lockout, linked numbers, SIM verification and role restrictions.
+Run the [integration suite](backend/test.mjs) with PostgreSQL running. It starts its own API on a temporary port and seeds a separate `telecome_auth_test` database. The test user needs schema creation and data access there. It uses a disposable customer and the three staff accounts to check registration, profile updates, OTP replay, expiry, lockout, linked numbers, SIM verification and role restrictions.
 
-The [browser tests](frontend/forms.test.mjs) require Chrome and a running Vite server. They use simulated API responses and do not modify MySQL.
+The [browser tests](frontend/forms.test.mjs) require Chrome and a running Vite server. They use simulated API responses and do not modify PostgreSQL.
 
 ## Local demo precautions
 

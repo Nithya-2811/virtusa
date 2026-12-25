@@ -26,5 +26,6 @@ Desktop.ini
 *.swp
 *~
 
-# Machine-specific MySQL trust anchor
+# Machine-specific database trust anchors
 backend/mysql-ca.pem
+backend/postgres-ca.pem

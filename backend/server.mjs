@@ -1,6 +1,6 @@
 import express from "express";
 import cookies from "cookie-parser";
-import mysql from "mysql2/promise";
+import pg from "pg";
 import { readFile } from "node:fs/promises";
 import {
   randomInt,
@@ -18,37 +18,20 @@ const testing = !import.meta.main && env.NODE_ENV === "test";
 const database = testing ? "telecome_auth_test" : "telecome_auth";
 if (env.NODE_ENV === "production")
   throw Error("Simulated SMS is only available in the local demo.");
-const ca = await readFile(new URL("mysql-ca.pem", import.meta.url)).catch(
-  (err) => {
-    if (err.code !== "ENOENT") throw err;
-    throw Error(
-      "Copy your local MySQL server's ca.pem to backend/mysql-ca.pem. See README.md.",
-    );
-  },
-);
-const options = {
+export const pool = new pg.Pool({
   host: "127.0.0.1",
-  port: Number(env.DB_PORT),
-  // MySQL's generated certificate has no loopback SAN. Trust only this instance's CA.
-  ssl: {
-    ca,
-    rejectUnauthorized: true,
-    verifyIdentity: false,
-    minVersion: "TLSv1.2",
-  },
+  port: Number(env.DB_PORT || 5432),
   user: env.DB_USER,
   password: env.DB_PASSWORD,
-};
-const init = await mysql.createConnection(options);
-await init.query(
-  "CREATE DATABASE IF NOT EXISTS " + database + " CHARACTER SET utf8mb4",
-);
-await init.end();
-export const pool = mysql.createPool({ ...options, database, queueLimit: 50 });
-for (const sql of (
-  await readFile(new URL("schema.sql", import.meta.url), "utf8")
-).split(";"))
-  if (sql.trim()) await pool.query(sql);
+  database,
+  ssl: {
+    ca: await readFile(new URL("postgres-ca.pem", import.meta.url)),
+    rejectUnauthorized: true,
+    minVersion: "TLSv1.2",
+  },
+  connectionTimeoutMillis: 5000,
+});
+await pool.query(await readFile(new URL("schema.sql", import.meta.url), "utf8"));
 export const app = express();
 app.disable("x-powered-by");
 app.locals.deliver = ({ action, target, code }) =>
@@ -104,16 +87,16 @@ app.use(cookies(), express.json({ limit: "8kb", inflate: false }));
 // One transaction per action. Row locks serialize retries, resends and verification.
 function route(path, handler, roles) {
   app.post("/api/" + path, async (req, res) => {
-    const db = await pool.getConnection();
-    const query = async (sql, ...args) => (await db.execute(sql, args))[0];
+    const db = await pool.connect();
+    const query = async (sql, ...args) => (await db.query(sql, args)).rows;
     const one = async (...args) => (await query(...args))[0];
     try {
-      await db.beginTransaction();
+      await db.query("BEGIN");
       const sid = hash(
         typeof req.cookies.veya === "string" ? req.cookies.veya : "",
       );
       const user = await one(
-        "SELECT u.* FROM users u JOIN sessions s ON s.userId=u.id WHERE digest=? AND expires>? FOR UPDATE",
+        "SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id WHERE digest=$1 AND expires>$2 FOR UPDATE",
         sid,
         Date.now(),
       );
@@ -129,16 +112,16 @@ function route(path, handler, roles) {
         res,
         body: req.body,
       });
-      await db.commit();
+      await db.query("COMMIT");
       if (res.locals.sms) app.locals.deliver(res.locals.sms);
       res.status(result.status || 200).json(result);
     } catch (e) {
-      await db.rollback();
+      await db.query("ROLLBACK");
       if (e instanceof z.ZodError)
         return res
           .status(400)
           .json({ error: "Check the information you entered." });
-      if (e.code === "ER_DUP_ENTRY")
+      if (e.code === "23505")
         return res
           .status(409)
           .json({ error: "This number is already registered." });
@@ -158,7 +141,7 @@ const account = async (query, user) => ({
   ...user,
   lines: (
     await query(
-      "SELECT phone FROM connections WHERE userId=? ORDER BY phone",
+      "SELECT phone FROM connections WHERE user_id=$1 ORDER BY phone",
       user.id,
     )
   ).map((x) => x.phone),
@@ -168,7 +151,7 @@ route("session", async ({ query, user }) => ({
   user: user ? await account(query, user) : null,
 }));
 route("logout", async ({ query, sid, res }) => {
-  await query("DELETE FROM sessions WHERE digest=?", sid);
+  await query("DELETE FROM sessions WHERE digest=$1", sid);
   res.clearCookie("veya");
   return { ok: true };
 });
@@ -177,7 +160,7 @@ route(
   async ({ body, query, user }) => {
     const data = profile.parse(body);
     await query(
-      "UPDATE users SET name=?,email=? WHERE id=?",
+      "UPDATE users SET name=$1,email=$2 WHERE id=$3",
       data.name,
       data.email,
       user.id,
@@ -213,7 +196,7 @@ route("send", async ({ body, user, one, query, sid, res }) => {
       check(user.alternate, "First verify an alternate contact.");
       check(
         await one(
-          "SELECT phone FROM connections WHERE userId=? AND phone=?",
+          "SELECT phone FROM connections WHERE user_id=$1 AND phone=$2",
           user.id,
           number,
         ),
@@ -225,10 +208,10 @@ route("send", async ({ body, user, one, query, sid, res }) => {
     }
     data.sid = sid;
   }
-  const owner = await one("SELECT * FROM connections WHERE phone=?", number);
+  const owner = await one("SELECT * FROM connections WHERE phone=$1", number);
   const deliver =
     action === "login"
-      ? Boolean(await one("SELECT id FROM users WHERE phone=?", number))
+      ? Boolean(await one("SELECT id FROM users WHERE phone=$1", number))
       : action !== "register" || !owner;
   if (action === "link") {
     check(!owner, "This number is already linked.");
@@ -239,14 +222,14 @@ route("send", async ({ body, user, one, query, sid, res }) => {
   }
   if (action === "alternate") {
     check(!user.alternate, "Alternate contact already set.");
-    check(owner?.userId !== user.id, "Use a number outside your account.");
+    check(owner?.user_id !== user.id, "Use a number outside your account.");
   }
   const scope = privateAction
     ? action + "-" + user.id
     : (action === "login" ? "phone-" : "register-") + number;
-  await query("INSERT IGNORE INTO challenges(scopeKey) VALUES (?)", scope);
+  await query("INSERT INTO challenges(scope_key) VALUES ($1) ON CONFLICT (scope_key) DO NOTHING", scope);
   const row = await one(
-    "SELECT * FROM challenges WHERE scopeKey=? FOR UPDATE",
+    "SELECT * FROM challenges WHERE scope_key=$1 FOR UPDATE",
     scope,
   );
   const now = Date.now();
@@ -258,9 +241,9 @@ route("send", async ({ body, user, one, query, sid, res }) => {
     429,
   );
   check(
-    row.sent + 30000 <= now,
+    Number(row.sent) + 30000 <= now,
     "Please wait " +
-      Math.ceil((row.sent + 30000 - now) / 1000) +
+      Math.ceil((Number(row.sent) + 30000 - now) / 1000) +
       " seconds before requesting another code.",
     429,
   );
@@ -268,7 +251,7 @@ route("send", async ({ body, user, one, query, sid, res }) => {
   const id = randomUUID();
   const expires = now + 300000;
   await query(
-    "UPDATE challenges SET challengeId=?,payload=?,digest=?,expires=?,sent=?,failures=IF(locked>0,0,failures),locked=0 WHERE scopeKey=?",
+    "UPDATE challenges SET challenge_id=$1,payload=$2,digest=$3,expires=$4,sent=$5,failures=CASE WHEN locked>0 THEN 0 ELSE failures END,locked=0 WHERE scope_key=$6",
     id,
     JSON.stringify({
       ...(deliver ? { ...data, target } : { action: "unavailable" }),
@@ -288,7 +271,7 @@ route("verify", async ({ body, user, query, one, sid, res }) => {
     .strict()
     .parse(body);
   const row = await one(
-    "SELECT * FROM challenges WHERE challengeId=? FOR UPDATE",
+    "SELECT * FROM challenges WHERE challenge_id=$1 FOR UPDATE",
     id,
   );
   check(row, "Code already used or replaced.");
@@ -319,7 +302,7 @@ route("verify", async ({ body, user, query, one, sid, res }) => {
   if (!timingSafeEqual(otpDigest(id, code), Buffer.from(row.digest, "hex"))) {
     const attempts = row.failures + 1;
     await query(
-      "UPDATE challenges SET failures=?,locked=? WHERE challengeId=?",
+      "UPDATE challenges SET failures=$1,locked=$2 WHERE challenge_id=$3",
       attempts,
       attempts >= 3 ? now + 900000 : 0,
       id,
@@ -334,24 +317,24 @@ route("verify", async ({ body, user, query, one, sid, res }) => {
   }
   check(action !== "unavailable", "Unable to verify this code.");
   if (action === "register") {
-    const result = await query(
-      "INSERT INTO users(phone,name,email) VALUES (?,?,?)",
+    const result = await one(
+      "INSERT INTO users(phone,name,email) VALUES ($1,$2,$3) RETURNING id",
       number,
       name,
       email,
     );
     await query(
-      "INSERT INTO connections VALUES (?,?)",
+      "INSERT INTO connections VALUES ($1,$2)",
       number,
-      result.insertId,
+      result.id,
     );
   }
   if (action === "login" || action === "register") {
-    user = await one("SELECT * FROM users WHERE phone=?", number);
+    user = await one("SELECT * FROM users WHERE phone=$1", number);
     const token = randomBytes(32).toString("hex");
-    await query("DELETE FROM sessions WHERE digest=? OR expires<=?", sid, now);
+    await query("DELETE FROM sessions WHERE digest=$1 OR expires<=$2", sid, now);
     await query(
-      "INSERT INTO sessions VALUES (?,?,?)",
+      "INSERT INTO sessions VALUES ($1,$2,$3)",
       hash(token),
       user.id,
       now + 28800000,
@@ -363,18 +346,18 @@ route("verify", async ({ body, user, query, one, sid, res }) => {
     });
   } else if (action === "link") {
     check(user.alternate !== number, "Alternate contact cannot be linked.");
-    await query("INSERT INTO connections VALUES (?,?)", number, user.id);
+    await query("INSERT INTO connections VALUES ($1,$2)", number, user.id);
   } else if (action === "alternate") {
     check(
       !user.alternate &&
         !(await one(
-          "SELECT phone FROM connections WHERE userId=? AND phone=?",
+          "SELECT phone FROM connections WHERE user_id=$1 AND phone=$2",
           user.id,
           number,
         )),
       "Invalid alternate contact.",
     );
-    await query("UPDATE users SET alternate=? WHERE id=?", number, user.id);
+    await query("UPDATE users SET alternate=$1 WHERE id=$2", number, user.id);
     user.alternate = number;
   } else if (action === "sim") {
     check(
@@ -382,12 +365,12 @@ route("verify", async ({ body, user, query, one, sid, res }) => {
       "Alternate contact changed.",
     );
     await query(
-      "INSERT INTO sim_verifications(userId,phone) VALUES (?,?)",
+      "INSERT INTO sim_verifications(user_id,phone) VALUES ($1,$2)",
       user.id,
       number,
     );
   }
-  await query("DELETE FROM challenges WHERE challengeId=?", id);
+  await query("DELETE FROM challenges WHERE challenge_id=$1", id);
   return account(query, user);
 });
 
@@ -405,11 +388,11 @@ if (process.argv.includes("--seed") || testing) {
   for (const [i, role] of roles.entries()) {
     const num = "900000000" + (i + 1);
     await pool.query(
-      "INSERT IGNORE INTO users(phone,name,role) VALUES (?,?,?)",
+      "INSERT INTO users(phone,name,role) VALUES ($1,$2,$3) ON CONFLICT (phone) DO NOTHING",
       [num, ["Aarav Rao", "Meera Shah", "Sam Roy", "Asha Das"][i], role],
     );
     await pool.query(
-      "INSERT IGNORE INTO connections SELECT phone,id FROM users WHERE phone=?",
+      "INSERT INTO connections SELECT phone,id FROM users WHERE phone=$1 ON CONFLICT (phone) DO NOTHING",
       [num],
     );
   }
